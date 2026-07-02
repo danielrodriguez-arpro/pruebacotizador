@@ -1,0 +1,1260 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+// Configuración de Firebase y Variables de Entorno (utilizadas en caso de persistencia)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'comparador-cotizaciones-default';
+const apiKey = ""; // La clave de API se inyecta en tiempo de ejecución
+
+// Datos de demostración iniciales para que la aplicación sea usable de inmediato
+const COTIZACIONES_PRECONFIGURADAS = [
+  {
+    id: "cot-1",
+    proponente: "TechSolutions S.A.S.",
+    valorTotal: 12500,
+    moneda: "USD",
+    validez: "30 días corridos",
+    tiempoEntrega: "15 días hábiles",
+    condicionesPago: "50% anticipado, 50% contra entrega",
+    garantia: "12 meses contra defectos de fábrica",
+    puntosClave: [
+      "Soporte técnico local 24/7 incluido",
+      "Envío gratuito a oficinas centrales",
+      "Equipos de última generación con procesadores Intel Core i7"
+    ],
+    puntosDebiles: [
+      "Tiempo de entrega estándar (no exprés)",
+      "Requiere un pago inicial del 50%"
+    ],
+    cumplimientoRequerimientos: "90% - Cumple con todas las especificaciones de hardware.",
+    puntuacion: { precio: 8, entrega: 7, garantia: 6, pago: 7, global: 7.8 }
+  },
+  {
+    id: "cot-2",
+    proponente: "Innova Technologies",
+    valorTotal: 11800,
+    moneda: "USD",
+    validez: "15 días corridos",
+    tiempoEntrega: "30 días calendario",
+    condicionesPago: "100% por adelantado",
+    garantia: "24 meses con cobertura extendida",
+    puntosClave: [
+      "El precio total más bajo del mercado",
+      "Garantía extendida de 2 años incluida sin costo",
+      "Incluye licencias de software básico"
+    ],
+    puntosDebiles: [
+      "Requiere el 100% de pago por adelantado",
+      "Plazo de entrega muy largo (30 días)",
+      "Validez de la oferta extremadamente corta (15 días)"
+    ],
+    cumplimientoRequerimientos: "85% - Faltan accesorios menores en el desglose.",
+    puntuacion: { precio: 10, entrega: 4, garantia: 9, pago: 3, global: 6.5 }
+  },
+  {
+    id: "cot-3",
+    proponente: "Global Equipment Corp",
+    valorTotal: 13900,
+    moneda: "USD",
+    validez: "45 días corridos",
+    tiempoEntrega: "3 días hábiles (Entrega Inmediata)",
+    condicionesPago: "Neto 30 días post-entrega",
+    garantia: "36 meses (Garantía Premium on-site)",
+    puntosClave: [
+      "Entrega prácticamente inmediata",
+      "La mejor condición de pago (Neto 30 días sin anticipos)",
+      "Garantía premium de 3 años con atención en sitio"
+    ],
+    puntosDebiles: [
+      "El precio más alto entre los proponentes",
+      "Soporte post-venta telefónico únicamente en días hábiles"
+    ],
+    cumplimientoRequerimientos: "100% - Cumple y supera los requerimientos mínimos de calidad.",
+    puntuacion: { precio: 6, entrega: 10, garantia: 10, pago: 10, global: 9.0 }
+  }
+];
+
+export default function App() {
+  const [cotizaciones, setCotizaciones] = useState(COTIZACIONES_PRECONFIGURADAS);
+  const [cotizacionSeleccionada, setCotizacionSeleccionada] = useState(null);
+  const [tabActiva, setTabActiva] = useState('comparativa'); // 'comparativa' | 'graficos' | 'asistente' | 'ingesta'
+  
+  // Estados para la ingesta manual / texto
+  const [textoInsumo, setTextoInsumo] = useState('');
+  const [analizandoTexto, setAnalizandoTexto] = useState(false);
+  const [errorAnalisis, setErrorAnalisis] = useState(null);
+  
+  // Estados para la ingesta por imagen
+  const [imagenBase64, setImagenBase64] = useState(null);
+  const [imagenNombre, setImagenNombre] = useState('');
+  const [dragActive, setDragActive] = useState(false);
+
+  // Estados del Chat de la IA
+  const [chatMensajes, setChatMensajes] = useState([
+    { role: 'assistant', text: '¡Hola! Soy tu Asistente IA de Adquisiciones. He analizado las cotizaciones actualmente cargadas. ¿En qué puedo ayudarte hoy? Puedes preguntarme cuál es la opción más conveniente, comparar plazos de entrega, o solicitarme un resumen de riesgos.' }
+  ]);
+  const [chatInput, setChatInput] = useState('');
+  const [enviandoChat, setEnviandoChat] = useState(false);
+  const chatEndRef = useRef(null);
+
+  // Auto scroll para el chat
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMensajes]);
+
+  // Función para ejecutar llamadas a Gemini con reintentos y backoff exponencial
+  const ejecutarLlamadaGemini = async (payload, endpoint) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${endpoint}?key=${apiKey}`;
+    let delay = 1000;
+    for (let i = 0; i < 5; i++) {
+      try {
+        const respuesta = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (respuesta.ok) {
+          return await respuesta.json();
+        }
+      } catch (error) {
+        // Fallback silencioso de reintento
+      }
+      await new Promise(resolve => setTimeout(resolve, delay));
+      delay *= 2;
+    }
+    throw new Error("No pudimos conectar con el motor de Inteligencia Artificial tras varios intentos. Por favor verifica tu conexión o reintenta en unos momentos.");
+  };
+
+  // Procesar cotización pegada como texto
+  const procesarCotizacionTexto = async () => {
+    if (!textoInsumo.trim()) {
+      setErrorAnalisis("Por favor ingresa o pega el texto de la cotización.");
+      return;
+    }
+
+    setAnalizandoTexto(true);
+    setErrorAnalisis(null);
+
+    const systemPrompt = `Eres un analista de adquisiciones experto. Tu tarea es extraer la información clave de la cotización provista en el texto del usuario y estructurarla exactamente según el esquema JSON solicitado. Sé preciso, estima la puntuación (de 1 a 10) basándote en las condiciones de mercado estándar (por ejemplo, menor precio obtiene mayor puntuación de precio; entrega en menos días obtiene mejor puntuación de entrega; mejores plazos de pago y mayor garantía obtienen mejores notas).`;
+
+    const schema = {
+      type: "OBJECT",
+      properties: {
+        proponente: { type: "STRING", description: "Nombre oficial de la empresa que cotiza" },
+        valorTotal: { type: "NUMBER", description: "Monto total cotizado (solo número, sin signos de moneda ni separadores de miles)" },
+        moneda: { type: "STRING", description: "Moneda de la transacción (ej. USD, COP, EUR, MXN)" },
+        validez: { type: "STRING", description: "Tiempo de validez de la oferta comercial" },
+        tiempoEntrega: { type: "STRING", description: "Tiempo de entrega prometido" },
+        condicionesPago: { type: "STRING", description: "Formas o condiciones de pago solicitadas" },
+        garantia: { type: "STRING", description: "Términos de la garantía del producto o servicio" },
+        puntosClave: { 
+          type: "ARRAY", 
+          items: { type: "STRING" },
+          description: "Lista de 2 a 4 ventajas clave u ofertas de valor añadidas identificadas"
+        },
+        puntosDebiles: { 
+          type: "ARRAY", 
+          items: { type: "STRING" },
+          description: "Lista de 1 a 3 desventajas o riesgos que presenta la propuesta"
+        },
+        cumplimientoRequerimientos: { type: "STRING", description: "Breve evaluación de cumplimiento (ej. Cumple 100%, Cumple parcialmente, etc.)" },
+        puntuacion: {
+          type: "OBJECT",
+          properties: {
+            precio: { type: "NUMBER", description: "Puntuación de 1 a 10 para el precio" },
+            entrega: { type: "NUMBER", description: "Puntuación de 1 a 10 para el tiempo de entrega" },
+            garantia: { type: "NUMBER", description: "Puntuación de 1 a 10 para los términos de garantía" },
+            pago: { type: "NUMBER", description: "Puntuación de 1 a 10 para la flexibilidad de pago" },
+            global: { type: "NUMBER", description: "Promedio ponderado global del proponente de 1 a 10" }
+          },
+          required: ["precio", "entrega", "garantia", "pago", "global"]
+        }
+      },
+      required: ["proponente", "valorTotal", "moneda", "validez", "tiempoEntrega", "condicionesPago", "garantia", "puntosClave", "puntosDebiles", "cumplimientoRequerimientos", "puntuacion"]
+    };
+
+    const payload = {
+      contents: [{ parts: [{ text: textoInsumo }] }],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: schema
+      }
+    };
+
+    try {
+      const data = await ejecutarLlamadaGemini(payload, 'gemini-2.5-flash-preview-09-2025:generateContent');
+      const textResponse = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (textResponse) {
+        const nuevaCotizacion = JSON.parse(textResponse);
+        nuevaCotizacion.id = 'cot-' + Date.now();
+        setCotizaciones(prev => [...prev, nuevaCotizacion]);
+        setTextoInsumo('');
+        setTabActiva('comparativa');
+      } else {
+        throw new Error("La IA no devolvió un formato válido.");
+      }
+    } catch (err) {
+      setErrorAnalisis(err.message || "Ocurrió un error inesperado analizando el texto.");
+    } finally {
+      setAnalizandoTexto(false);
+    }
+  };
+
+  // Procesar cotización desde una imagen cargada
+  const procesarCotizacionImagen = async () => {
+    if (!imagenBase64) {
+      setErrorAnalisis("Por favor carga una imagen de la cotización primero.");
+      return;
+    }
+
+    setAnalizandoTexto(true);
+    setErrorAnalisis(null);
+
+    const systemPrompt = `Eres un transcriptor de documentos y analista de adquisiciones experto. Analiza la imagen de la cotización provista, extrae toda la información relevante de proponente, costos, tiempos de entrega, validez de oferta y condiciones de pago. Genera un JSON estructurado que contenga los datos exactamente según el esquema indicado.`;
+
+    const schema = {
+      type: "OBJECT",
+      properties: {
+        proponente: { type: "STRING", description: "Nombre oficial del proponente" },
+        valorTotal: { type: "NUMBER", description: "Valor monetario total cotizado" },
+        moneda: { type: "STRING", description: "Moneda de la cotización" },
+        validez: { type: "STRING", description: "Plazo de validez de la oferta" },
+        tiempoEntrega: { type: "STRING", description: "Tiempo de entrega ofrecido" },
+        condicionesPago: { type: "STRING", description: "Condición de pago requerida" },
+        garantia: { type: "STRING", description: "Garantía incluida" },
+        puntosClave: { type: "ARRAY", items: { type: "STRING" } },
+        puntosDebiles: { type: "ARRAY", items: { type: "STRING" } },
+        cumplimientoRequerimientos: { type: "STRING" },
+        puntuacion: {
+          type: "OBJECT",
+          properties: {
+            precio: { type: "NUMBER" },
+            entrega: { type: "NUMBER" },
+            garantia: { type: "NUMBER" },
+            pago: { type: "NUMBER" },
+            global: { type: "NUMBER" }
+          },
+          required: ["precio", "entrega", "garantia", "pago", "global"]
+        }
+      },
+      required: ["proponente", "valorTotal", "moneda", "validez", "tiempoEntrega", "condicionesPago", "garantia", "puntosClave", "puntosDebiles", "cumplimientoRequerimientos", "puntuacion"]
+    };
+
+    // Extraer solo la parte base64 pura de la URL de datos
+    const base64Pure = imagenBase64.split(',')[1];
+
+    const payload = {
+      contents: [{
+        parts: [
+          { text: "Por favor analiza esta cotización y estructúrala." },
+          { inlineData: { mimeType: "image/png", data: base64Pure } }
+        ]
+      }],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      generationConfig: {
+        responseMimeType: "application/json",
+        responseSchema: schema
+      }
+    };
+
+    try {
+      const data = await ejecutarLlamadaGemini(payload, 'gemini-2.5-flash-preview-09-2025:generateContent');
+      const textResponse = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (textResponse) {
+        const nuevaCotizacion = JSON.parse(textResponse);
+        nuevaCotizacion.id = 'cot-' + Date.now();
+        setCotizaciones(prev => [...prev, nuevaCotizacion]);
+        setImagenBase64(null);
+        setImagenNombre('');
+        setTabActiva('comparativa');
+      } else {
+        throw new Error("No se pudo extraer la información del documento de manera estructurada.");
+      }
+    } catch (err) {
+      setErrorAnalisis(err.message || "Ocurrió un error leyendo la imagen. Asegúrate de que sea clara y legible.");
+    } finally {
+      setAnalizandoTexto(false);
+    }
+  };
+
+  // Manejo de drag & drop para imágenes
+  const handleDrag = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type === "dragenter" || e.type === "dragover") {
+      setDragActive(true);
+    } else if (e.type === "dragleave") {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragActive(false);
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      tratarArchivoImagen(e.dataTransfer.files[0]);
+    }
+  };
+
+  const handleFileInput = (e) => {
+    if (e.target.files && e.target.files[0]) {
+      tratarArchivoImagen(e.target.files[0]);
+    }
+  };
+
+  const tratarArchivoImagen = (file) => {
+    if (!file.type.startsWith('image/')) {
+      setErrorAnalisis("Por favor, sube únicamente archivos de tipo imagen (PNG, JPG, WEBP).");
+      return;
+    }
+    setImagenNombre(file.name);
+    const lector = new FileReader();
+    lector.onloadend = () => {
+      setImagenBase64(lector.result);
+    };
+    lector.readAsDataURL(file);
+  };
+
+  // Eliminar una cotización de la lista
+  const eliminarCotizacion = (id) => {
+    setCotizaciones(prev => prev.filter(c => c.id !== id));
+    if (cotizacionSeleccionada?.id === id) {
+      setCotizacionSeleccionada(null);
+    }
+  };
+
+  // Resetear la plataforma a los datos iniciales
+  const restaurarOriginales = () => {
+    setCotizaciones(COTIZACIONES_PRECONFIGURADAS);
+    setCotizacionSeleccionada(null);
+  };
+
+  // Limpiar todas las cotizaciones
+  const limpiarTodas = () => {
+    setCotizaciones([]);
+    setCotizacionSeleccionada(null);
+  };
+
+  // Exportar datos a un archivo Excel legible (Formato CSV compatible con Excel de Latam/España)
+  const exportarExcel = () => {
+    if (cotizaciones.length === 0) return;
+
+    // Encabezados
+    let csvContent = "\ufeff"; // BOM para asegurar caracteres en español en Excel
+    const headers = [
+      "Proponente",
+      "Valor Total",
+      "Moneda",
+      "Validez de Oferta",
+      "Plazo de Entrega",
+      "Condiciones de Pago",
+      "Garantía",
+      "Cumplimiento",
+      "Puntuación Global"
+    ];
+    csvContent += headers.join(";") + "\n";
+
+    // Filas
+    cotizaciones.forEach(cot => {
+      const fila = [
+        `"${cot.proponente.replace(/"/g, '""')}"`,
+        cot.valorTotal,
+        `"${cot.moneda}"`,
+        `"${cot.validez.replace(/"/g, '""')}"`,
+        `"${cot.tiempoEntrega.replace(/"/g, '""')}"`,
+        `"${cot.condicionesPago.replace(/"/g, '""')}"`,
+        `"${cot.garantia.replace(/"/g, '""')}"`,
+        `"${cot.cumplimientoRequerimientos.replace(/"/g, '""')}"`,
+        cot.puntuacion?.global || 'N/A'
+      ];
+      csvContent += fila.join(";") + "\n";
+    });
+
+    // Descarga del archivo
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `Comparativo_Cotizaciones_${new Date().toISOString().slice(0,10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // Enviar mensaje al Asistente IA de Adquisiciones
+  const enviarMensajeChat = async (e) => {
+    e.preventDefault();
+    if (!chatInput.trim() || enviandoChat) return;
+
+    const mensajeUsuario = chatInput;
+    setChatMensajes(prev => [...prev, { role: 'user', text: mensajeUsuario }]);
+    setChatInput('');
+    setEnviandoChat(true);
+
+    const contextoCotizaciones = JSON.stringify(cotizaciones, null, 2);
+    const systemPrompt = `Eres un asesor estratégico de compras y adquisiciones corporativas. Tu objetivo es ayudar al usuario a comparar y analizar las cotizaciones de proveedores que tiene cargadas en la plataforma. Utiliza un tono analítico, corporativo, claro y sumamente profesional. Responde con base estricta en el contexto de cotizaciones provisto.
+    Contexto de cotizaciones cargadas actualmente en la plataforma:
+    ${contextoCotizaciones}`;
+
+    const payload = {
+      contents: [{ parts: [{ text: mensajeUsuario }] }],
+      systemInstruction: { parts: [{ text: systemPrompt }] }
+    };
+
+    try {
+      const data = await ejecutarLlamadaGemini(payload, 'gemini-2.5-flash-preview-09-2025:generateContent');
+      const textResponse = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (textResponse) {
+        setChatMensajes(prev => [...prev, { role: 'assistant', text: textResponse }]);
+      } else {
+        setChatMensajes(prev => [...prev, { role: 'assistant', text: 'Lo siento, no logré procesar una respuesta coherente en este momento.' }]);
+      }
+    } catch (err) {
+      setChatMensajes(prev => [...prev, { role: 'assistant', text: `Ocurrió un error al consultar con el motor de IA: ${err.message}` }]);
+    } finally {
+      setEnviandoChat(false);
+    }
+  };
+
+  // Obtener cotización con mejor precio (calculado de manera segura)
+  const cotMasBarata = cotizaciones.length > 0 
+    ? cotizaciones.reduce((min, c) => (c.valorTotal < min.valorTotal ? c : min), cotizaciones[0]) 
+    : null;
+
+  // Obtener cotización con mejor puntuación global (calculado de manera segura)
+  const cotMejorPuntuada = cotizaciones.length > 0 
+    ? cotizaciones.reduce((max, c) => ((c.puntuacion?.global || 0) > (max.puntuacion?.global || 0) ? c : max), cotizaciones[0]) 
+    : null;
+
+  return (
+    <div className="min-h-screen bg-slate-900 text-slate-100 flex flex-col font-sans selection:bg-indigo-500 selection:text-white">
+      
+      {/* Header Principal */}
+      <header className="border-b border-slate-800 bg-slate-900/85 backdrop-blur sticky top-0 z-30 px-4 py-4 md:px-8 flex flex-col md:flex-row justify-between items-center gap-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 bg-gradient-to-tr from-indigo-600 to-violet-500 rounded-xl shadow-lg shadow-indigo-500/20">
+            <svg className="w-6 h-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 002 2h2a2 2 0 002-2z" />
+            </svg>
+          </div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight bg-gradient-to-r from-white via-slate-100 to-slate-400 bg-clip-text text-transparent">
+              SmartQuote Analyzer
+            </h1>
+            <p className="text-xs text-slate-400 font-medium">Plataforma Avanzada de Ingesta y Comparativa de Cotizaciones con IA</p>
+          </div>
+        </div>
+
+        {/* Acciones del Header */}
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            onClick={() => setTabActiva('ingesta')}
+            className={`px-4 py-2 text-sm font-semibold rounded-lg transition-all flex items-center gap-2 border ${
+              tabActiva === 'ingesta' 
+                ? 'bg-indigo-600 border-indigo-500 text-white shadow-md shadow-indigo-600/10' 
+                : 'bg-slate-800/80 border-slate-700/60 hover:bg-slate-800 text-slate-200 hover:text-white'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3m0 0v3m0-3h3m-3 0H9m12 0a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            Ingestar Cotización
+          </button>
+          
+          <button
+            onClick={exportarExcel}
+            disabled={cotizaciones.length === 0}
+            className={`px-4 py-2 text-sm font-semibold rounded-lg transition-all flex items-center gap-2 border ${
+              cotizaciones.length > 0 
+                ? 'bg-emerald-600/90 hover:bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-600/10 cursor-pointer' 
+                : 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+            Exportar Excel (.csv)
+          </button>
+        </div>
+      </header>
+
+      {/* Contenedor Principal */}
+      <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
+        
+        {/* Sidebar Izquierda - Listado de Cotizaciones */}
+        <aside className="w-full lg:w-80 border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-900/50 flex flex-col shrink-0">
+          <div className="p-4 border-b border-slate-800/80 flex justify-between items-center bg-slate-950/20">
+            <h2 className="text-sm font-bold tracking-wider text-slate-400 uppercase">Propuestas Cargadas</h2>
+            <span className="px-2 py-0.5 bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 text-xs font-bold rounded-full">
+              {cotizaciones.length}
+            </span>
+          </div>
+
+          {/* Lista de Cotizaciones */}
+          <div className="p-4 flex-1 overflow-y-auto space-y-3 max-h-60 lg:max-h-none">
+            {cotizaciones.length === 0 ? (
+              <div className="text-center py-8 text-slate-500">
+                <svg className="w-10 h-10 mx-auto text-slate-600 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                </svg>
+                <p className="text-sm">Sin cotizaciones ingresadas.</p>
+                <button 
+                  onClick={() => setTabActiva('ingesta')} 
+                  className="mt-2 text-xs font-semibold text-indigo-400 hover:text-indigo-300 transition"
+                >
+                  Cargar primera cotización &rarr;
+                </button>
+              </div>
+            ) : (
+              cotizaciones.map((cot) => {
+                const esMasBarato = cotMasBarata && cot.id === cotMasBarata.id;
+                const esMejorPuntaje = cotMejorPuntuada && cot.id === cotMejorPuntuada.id;
+                return (
+                  <div 
+                    key={cot.id}
+                    onClick={() => setCotizacionSeleccionada(cot)}
+                    className={`p-3.5 rounded-xl border transition-all cursor-pointer relative overflow-hidden group ${
+                      cotizacionSeleccionada?.id === cot.id
+                        ? 'bg-slate-800/90 border-indigo-500/80 shadow-md shadow-indigo-500/5'
+                        : 'bg-slate-900 border-slate-800/60 hover:bg-slate-800/50 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex justify-between items-start gap-2">
+                      <h3 className="font-semibold text-sm text-slate-100 group-hover:text-white transition line-clamp-1">
+                        {cot.proponente}
+                      </h3>
+                      <button 
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          eliminarCotizacion(cot.id);
+                        }}
+                        className="text-slate-500 hover:text-rose-400 p-1 rounded-md hover:bg-slate-800/80 transition"
+                        title="Eliminar propuesta"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </button>
+                    </div>
+
+                    <div className="mt-2 flex items-baseline gap-1.5">
+                      <span className="text-base font-extrabold text-white">
+                        {cot.valorTotal.toLocaleString('es-CO', { style: 'currency', currency: cot.moneda, maximumFractionDigits: 0 })}
+                      </span>
+                      <span className="text-xs text-slate-400 uppercase font-medium">{cot.moneda}</span>
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {esMasBarato && (
+                        <span className="text-[10px] bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold px-1.5 py-0.5 rounded">
+                          Mejor Precio
+                        </span>
+                      )}
+                      {esMejorPuntaje && (
+                        <span className="text-[10px] bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 font-bold px-1.5 py-0.5 rounded">
+                          Líder IA
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Acciones del listado */}
+          <div className="p-4 border-t border-slate-800 flex justify-between items-center gap-2 bg-slate-950/20">
+            <button 
+              onClick={restaurarOriginales}
+              className="text-xs font-medium text-slate-400 hover:text-white transition flex items-center gap-1.5"
+              title="Restaurar las 3 cotizaciones de demostración"
+            >
+              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 7.89M9 11l3-3 3 3m-3-3v12" />
+              </svg>
+              Ver Demo
+            </button>
+            
+            <button 
+              onClick={limpiarTodas}
+              className="text-xs font-medium text-rose-400/90 hover:text-rose-400 transition flex items-center gap-1.5"
+            >
+              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+              Limpiar Todo
+            </button>
+          </div>
+        </aside>
+
+        {/* Zona Central de Trabajo */}
+        <main className="flex-1 flex flex-col bg-slate-950 overflow-y-auto">
+          
+          {/* Navegación por Pestañas */}
+          <nav className="border-b border-slate-800 bg-slate-900/40 p-2 flex items-center gap-1 sticky top-0 z-10 backdrop-blur">
+            <button
+              onClick={() => setTabActiva('comparativa')}
+              className={`px-4 py-2 text-xs md:text-sm font-semibold rounded-lg transition-all flex items-center gap-2 ${
+                tabActiva === 'comparativa' 
+                  ? 'bg-slate-800 text-white shadow-inner' 
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/30'
+              }`}
+            >
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M9 17v-2m3 2v-4m3 12v-6m-9-3H9m12 0-3-3m3 3-3 3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+              </svg>
+              Cuadro Comparativo
+            </button>
+
+            <button
+              onClick={() => setTabActiva('graficos')}
+              className={`px-4 py-2 text-xs md:text-sm font-semibold rounded-lg transition-all flex items-center gap-2 ${
+                tabActiva === 'graficos' 
+                  ? 'bg-slate-800 text-white shadow-inner' 
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/30'
+              }`}
+            >
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M11 3.055A9.003 9.003 0 1020.945 13H11V3.055z" />
+                <path strokeLinecap="round" strokeLinejoin="round" d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z" />
+              </svg>
+              Análisis Gráfico
+            </button>
+
+            <button
+              onClick={() => setTabActiva('asistente')}
+              className={`px-4 py-2 text-xs md:text-sm font-semibold rounded-lg transition-all flex items-center gap-2 relative ${
+                tabActiva === 'asistente' 
+                  ? 'bg-slate-800 text-white shadow-inner' 
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/30'
+              }`}
+            >
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-indigo-500"></span>
+              </span>
+              Asistente de Adquisiciones IA
+            </button>
+          </nav>
+
+          {/* Contenido de la pestaña activa */}
+          <div className="p-4 md:p-6 flex-1">
+            
+            {/* Pestaña: Cuadro Comparativo */}
+            {tabActiva === 'comparativa' && (
+              <div className="space-y-6">
+                
+                {/* Resumen de KPI Rápidos */}
+                {cotizaciones.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl flex items-center gap-4">
+                      <div className="p-3 bg-emerald-500/10 text-emerald-400 rounded-xl">
+                        <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">Mejor Precio Oferta</p>
+                        <h3 className="text-lg font-bold text-slate-100">{cotMasBarata?.proponente}</h3>
+                        <p className="text-xs text-emerald-400 font-semibold">
+                          {cotMasBarata?.valorTotal.toLocaleString('es-CO', { style: 'currency', currency: cotMasBarata?.moneda, maximumFractionDigits: 0 })}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl flex items-center gap-4">
+                      <div className="p-3 bg-indigo-500/10 text-indigo-400 rounded-xl">
+                        <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                        </svg>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">Mejor Calificación Global</p>
+                        <h3 className="text-lg font-bold text-slate-100">{cotMejorPuntuada?.proponente}</h3>
+                        <p className="text-xs text-indigo-400 font-semibold">Nota Global: {cotMejorPuntuada?.puntuacion?.global}/10</p>
+                      </div>
+                    </div>
+
+                    <div className="p-4 bg-slate-900/60 border border-slate-800/80 rounded-2xl flex items-center gap-4">
+                      <div className="p-3 bg-amber-500/10 text-amber-400 rounded-xl">
+                        <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">Despacho más Veloz</p>
+                        <h3 className="text-lg font-bold text-slate-100">
+                          {cotizaciones.reduce((fastest, c) => {
+                            // Comparación heurística simple del texto de tiempo de entrega
+                            const extractDays = (txt) => {
+                              const match = txt.match(/\d+/);
+                              return match ? parseInt(match[0], 10) : 999;
+                            };
+                            return extractDays(c.tiempoEntrega) < extractDays(fastest.tiempoEntrega) ? c : fastest;
+                          }, cotizaciones[0])?.proponente || 'N/A'}
+                        </h3>
+                        <p className="text-xs text-amber-400 font-semibold">
+                          {cotizaciones.reduce((fastest, c) => {
+                            const extractDays = (txt) => {
+                              const match = txt.match(/\d+/);
+                              return match ? parseInt(match[0], 10) : 999;
+                            };
+                            return extractDays(c.tiempoEntrega) < extractDays(fastest.tiempoEntrega) ? c : fastest;
+                          }, cotizaciones[0])?.tiempoEntrega || 'N/A'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Tabla de Comparación Principal */}
+                <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl">
+                  <div className="p-5 border-b border-slate-800 bg-slate-900/40 flex justify-between items-center flex-wrap gap-4">
+                    <div>
+                      <h2 className="text-base font-bold text-slate-100">Cuadro Analítico Comparativo</h2>
+                      <p className="text-xs text-slate-400">Visión global estructurada de todas las ofertas vigentes.</p>
+                    </div>
+                  </div>
+
+                  {cotizaciones.length === 0 ? (
+                    <div className="py-16 text-center text-slate-500">
+                      <p className="text-sm">No hay datos disponibles para comparar. Por favor ingesta cotizaciones primero.</p>
+                      <button
+                        onClick={() => setTabActiva('ingesta')}
+                        className="mt-4 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs rounded-lg transition"
+                      >
+                        Ingestar propuestas de inmediato
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm border-collapse min-w-[800px]">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400 bg-slate-950/40 font-semibold">
+                            <th className="p-4 font-bold text-slate-300">Criterio / Factor</th>
+                            {cotizaciones.map(cot => (
+                              <th key={cot.id} className="p-4 text-center border-l border-slate-800/80 w-1/4 min-w-[200px]">
+                                <span className="text-slate-100 block font-extrabold text-sm tracking-wide">{cot.proponente}</span>
+                                <span className="inline-block mt-1 text-xs px-2 py-0.5 bg-slate-800 text-slate-400 rounded-full font-medium">Proveedor</span>
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          
+                          {/* Fila: Valor Total */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-emerald-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                              </svg>
+                              Valor Total
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80">
+                                <span className="text-base font-extrabold text-white">
+                                  {cot.valorTotal.toLocaleString('es-CO', { style: 'currency', currency: cot.moneda, maximumFractionDigits: 0 })}
+                                </span>
+                                <span className="text-xs block text-slate-400 mt-0.5">{cot.moneda}</span>
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Plazo de Entrega */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-amber-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                              </svg>
+                              Plazo de Entrega
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80 text-slate-200 font-medium">
+                                {cot.tiempoEntrega}
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Validez de la Oferta */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-blue-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                              </svg>
+                              Validez de Oferta
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80 text-slate-200">
+                                {cot.validez}
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Condiciones de Pago */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-violet-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" />
+                              </svg>
+                              Condiciones de Pago
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80 text-slate-200">
+                                {cot.condicionesPago}
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Garantía Ofrecida */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-indigo-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                              </svg>
+                              Garantía
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80 text-slate-200">
+                                {cot.garantia}
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Cumplimiento de Requerimientos */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-sky-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                              </svg>
+                              Cumplimiento Técnico
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80 text-slate-300 text-xs">
+                                {cot.cumplimientoRequerimientos}
+                              </td>
+                            ))}
+                          </tr>
+
+                          {/* Fila: Puntuación Global IA */}
+                          <tr className="hover:bg-slate-800/20 transition">
+                            <td className="p-4 font-semibold text-slate-300 flex items-center gap-2">
+                              <svg className="w-4 h-4 text-amber-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.907c.961 0 1.36 1.243.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.77-.567-.372-1.81.588-1.81h4.906a1 1 0 00.95-.69l1.519-4.674z" />
+                              </svg>
+                              Puntuación Global IA
+                            </td>
+                            {cotizaciones.map(cot => (
+                              <td key={cot.id} className="p-4 text-center border-l border-slate-800/80">
+                                <div className="flex items-center justify-center gap-1">
+                                  <span className="text-sm font-extrabold text-white bg-indigo-900/50 px-2 py-0.5 border border-indigo-500/20 rounded">
+                                    {cot.puntuacion?.global || 'N/A'}
+                                  </span>
+                                  <span className="text-xs text-slate-500">/ 10</span>
+                                </div>
+                              </td>
+                            ))}
+                          </tr>
+
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Grid de Puntos Clave & Debilidades de cada proponente */}
+                {cotizaciones.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    {cotizaciones.map(cot => (
+                      <div key={cot.id} className="bg-slate-900/40 border border-slate-800/80 rounded-2xl p-5 space-y-4">
+                        <div className="flex justify-between items-center pb-2 border-b border-slate-800">
+                          <h3 className="font-extrabold text-white text-sm tracking-wide">{cot.proponente}</h3>
+                          <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-800 font-bold text-indigo-400 border border-indigo-500/10">
+                            FODA Rápido
+                          </span>
+                        </div>
+
+                        {/* Puntos Fuertes */}
+                        <div className="space-y-2">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            </svg>
+                            Fortalezas / Ventajas
+                          </h4>
+                          <ul className="space-y-1.5 pl-5 list-disc text-xs text-slate-300">
+                            {cot.puntosClave?.map((item, idx) => (
+                              <li key={idx}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        {/* Debilidades */}
+                        <div className="space-y-2">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
+                            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                            </svg>
+                            Puntos Débiles / Riesgos
+                          </h4>
+                          <ul className="space-y-1.5 pl-5 list-disc text-xs text-slate-300">
+                            {cot.puntosDebiles?.map((item, idx) => (
+                              <li key={idx}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+              </div>
+            )}
+
+            {/* Pestaña: Análisis Gráfico */}
+            {tabActiva === 'graficos' && (
+              <div className="space-y-8">
+                
+                {cotizaciones.length === 0 ? (
+                  <div className="py-16 text-center text-slate-500 bg-slate-900/40 border border-slate-800 rounded-2xl">
+                    <p className="text-sm">Por favor ingesta cotizaciones para proyectar el análisis gráfico.</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                    
+                    {/* Gráfico de Barras de Costo Total (SVG nativo para máxima consistencia) */}
+                    <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6">
+                      <div className="mb-4">
+                        <h3 className="font-bold text-slate-100 text-sm md:text-base">Comparación de Costo Total</h3>
+                        <p className="text-xs text-slate-400">Menor costo es más favorable (valores expresados en moneda original).</p>
+                      </div>
+
+                      <div className="space-y-5 pt-2">
+                        {cotizaciones.map(cot => {
+                          // Calcular porcentaje relativo al costo máximo para dimensionar barra
+                          const maxCosto = Math.max(...cotizaciones.map(c => c.valorTotal));
+                          const porcentaje = (cot.valorTotal / maxCosto) * 100;
+                          const esMasBarato = cotMasBarata && cot.id === cotMasBarata.id;
+
+                          return (
+                            <div key={cot.id} className="space-y-1.5">
+                              <div className="flex justify-between items-center text-xs">
+                                <span className="font-semibold text-slate-200">{cot.proponente}</span>
+                                <span className="font-bold text-white">
+                                  {cot.valorTotal.toLocaleString('es-CO', { style: 'currency', currency: cot.moneda, maximumFractionDigits: 0 })}
+                                </span>
+                              </div>
+                              <div className="w-full bg-slate-800 h-6 rounded-lg overflow-hidden relative">
+                                <div 
+                                  className={`h-full rounded-lg transition-all duration-1000 ${
+                                    esMasBarato 
+                                      ? 'bg-gradient-to-r from-emerald-500 to-teal-400' 
+                                      : 'bg-gradient-to-r from-indigo-500 to-violet-500'
+                                  }`}
+                                  style={{ width: `${porcentaje}%` }}
+                                />
+                                {esMasBarato && (
+                                  <span className="absolute left-2.5 top-1 text-[9px] font-black tracking-wider uppercase text-emerald-950 bg-emerald-300 px-1 rounded">
+                                    Oferta Más Económica
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Calificaciones por Criterios (Scorecard) */}
+                    <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6">
+                      <div className="mb-4">
+                        <h3 className="font-bold text-slate-100 text-sm md:text-base">Métricas Multicriterio (1 - 10)</h3>
+                        <p className="text-xs text-slate-400">Evaluación ponderada por criterios específicos de compra.</p>
+                      </div>
+
+                      <div className="space-y-5">
+                        {cotizaciones.map(cot => (
+                          <div key={cot.id} className="p-4 bg-slate-950/40 rounded-xl border border-slate-800/60 space-y-3">
+                            <div className="flex justify-between items-center">
+                              <span className="text-xs font-extrabold text-white uppercase tracking-wider">{cot.proponente}</span>
+                              <span className="text-xs font-black text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded-full border border-indigo-500/10">
+                                Global: {cot.puntuacion?.global || 'N/A'}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-center text-xs">
+                              <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800/80">
+                                <p className="text-[10px] text-slate-400 font-semibold mb-1 uppercase tracking-wider">Precio</p>
+                                <span className="font-extrabold text-white text-base">{cot.puntuacion?.precio || 0}</span>
+                              </div>
+                              <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800/80">
+                                <p className="text-[10px] text-slate-400 font-semibold mb-1 uppercase tracking-wider">Entrega</p>
+                                <span className="font-extrabold text-white text-base">{cot.puntuacion?.entrega || 0}</span>
+                              </div>
+                              <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800/80">
+                                <p className="text-[10px] text-slate-400 font-semibold mb-1 uppercase tracking-wider">Garantía</p>
+                                <span className="font-extrabold text-white text-base">{cot.puntuacion?.garantia || 0}</span>
+                              </div>
+                              <div className="bg-slate-900/80 p-2 rounded-lg border border-slate-800/80">
+                                <p className="text-[10px] text-slate-400 font-semibold mb-1 uppercase tracking-wider">Pagos</p>
+                                <span className="font-extrabold text-white text-base">{cot.puntuacion?.pago || 0}</span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                  </div>
+                )}
+
+              </div>
+            )}
+
+            {/* Pestaña: Asistente de Adquisiciones IA */}
+            {tabActiva === 'asistente' && (
+              <div className="space-y-4 max-w-4xl mx-auto flex flex-col h-[600px] border border-slate-800 bg-slate-900/35 rounded-2xl overflow-hidden shadow-xl">
+                
+                {/* Cabecera del chat */}
+                <div className="p-4 bg-slate-900/80 border-b border-slate-800 flex items-center gap-3">
+                  <div className="p-2 bg-indigo-500/10 text-indigo-400 rounded-lg shrink-0">
+                    <svg className="w-5 h-5 animate-pulse" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                    </svg>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-100">Consultoría de Compras IA</h3>
+                    <p className="text-[10px] text-slate-400">Analizando el portafolio actual de ofertas en memoria.</p>
+                  </div>
+                </div>
+
+                {/* Zona de Mensajes */}
+                <div className="flex-1 p-4 overflow-y-auto space-y-4 bg-slate-950/45">
+                  {chatMensajes.map((msg, index) => (
+                    <div 
+                      key={index}
+                      className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                    >
+                      <div className={`max-w-[85%] rounded-2xl p-4 text-xs md:text-sm shadow-md leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'bg-indigo-600 text-white rounded-br-none'
+                          : 'bg-slate-900 text-slate-200 border border-slate-800/80 rounded-bl-none'
+                      }`}>
+                        {/* Render simple de párrafos con saltos de línea para mantener prolijidad */}
+                        {msg.text.split('\n').map((line, i) => (
+                          <p key={i} className={i > 0 ? "mt-1.5" : ""}>{line}</p>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                  {enviandoChat && (
+                    <div className="flex justify-start">
+                      <div className="bg-slate-900 border border-slate-800/80 rounded-2xl rounded-bl-none p-4 text-xs md:text-sm text-slate-400 flex items-center gap-2">
+                        <span className="flex h-2 w-2 relative">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span>
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-indigo-500"></span>
+                        </span>
+                        <span>Asistente analizando propuestas...</span>
+                      </div>
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Input de Chat */}
+                <form onSubmit={enviarMensajeChat} className="p-4 bg-slate-900/80 border-t border-slate-800 flex gap-2">
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Ej. ¿Cuál proveedor ofrece mejores condiciones financieras o menor riesgo de entrega?"
+                    disabled={enviandoChat || cotizaciones.length === 0}
+                    className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-xs md:text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/25 transition disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={enviandoChat || !chatInput.trim() || cotizaciones.length === 0}
+                    className="bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 font-bold px-5 py-3 rounded-xl text-white text-xs md:text-sm transition flex items-center gap-1.5 shrink-0 shadow-lg shadow-indigo-600/10 cursor-pointer"
+                  >
+                    Enviar
+                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                    </svg>
+                  </button>
+                </form>
+
+              </div>
+            )}
+
+            {/* Pestaña: Ingesta de Cotizaciones */}
+            {tabActiva === 'ingesta' && (
+              <div className="max-w-4xl mx-auto space-y-8">
+                
+                <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6">
+                  <div className="mb-6">
+                    <h2 className="text-lg font-bold text-slate-100">Ingesta de Nueva Propuesta Comercial</h2>
+                    <p className="text-xs text-slate-400">Puedes cargar una imagen del documento (PNG, JPG, WEBP) o copiar y pegar el texto para que la IA realice la extracción y categorización.</p>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    
+                    {/* Ingesta por Imagen */}
+                    <div className="space-y-4">
+                      <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
+                        <span className="p-1.5 bg-indigo-500/10 text-indigo-400 rounded-md">
+                          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M4 16l4.586-4.586a1 1 0 011.414 0L16 17m0 0l1-1m-1 1k-3-3m-3 3H8M12 2a10 10 0 100 20 10 10 0 000-20z" />
+                          </svg>
+                        </span>
+                        Método A: Imagen del Documento
+                      </h3>
+
+                      <div 
+                        onDragEnter={handleDrag}
+                        onDragOver={handleDrag}
+                        onDragLeave={handleDrag}
+                        onDrop={handleDrop}
+                        className={`border-2 border-dashed rounded-xl p-6 text-center transition-all flex flex-col items-center justify-center min-h-[220px] ${
+                          dragActive 
+                            ? 'border-indigo-500 bg-indigo-500/5' 
+                            : 'border-slate-800 bg-slate-950 hover:bg-slate-900/60'
+                        }`}
+                      >
+                        {imagenBase64 ? (
+                          <div className="space-y-3 w-full">
+                            <div className="relative mx-auto max-w-[120px] max-h-[120px] rounded-lg overflow-hidden border border-slate-800">
+                              <img src={imagenBase64} alt="Previsualización" className="object-cover w-full h-full" />
+                            </div>
+                            <p className="text-xs text-slate-300 font-medium truncate max-w-xs mx-auto">{imagenNombre}</p>
+                            <div className="flex justify-center gap-2">
+                              <button 
+                                onClick={() => { setImagenBase64(null); setImagenNombre(''); }}
+                                className="text-xs text-rose-400 hover:text-rose-300 transition font-semibold"
+                              >
+                                Quitar Imagen
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <svg className="w-10 h-10 text-slate-600 mx-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M4 16l4.586-4.586a1 1 0 011.414 0L16 17m0 0l1-1m-1 1l-3-3m-3 3H8m13 0a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            </svg>
+                            <p className="text-xs text-slate-400">Arrastra una imagen de la cotización aquí</p>
+                            <p className="text-[10px] text-slate-500">o también puedes hacer clic abajo para examinar</p>
+                            <label className="inline-block mt-2 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-lg text-xs font-semibold cursor-pointer transition">
+                              Seleccionar Archivo
+                              <input type="file" accept="image/*" className="hidden" onChange={handleFileInput} />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        onClick={procesarCotizacionImagen}
+                        disabled={analizandoTexto || !imagenBase64}
+                        className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 font-bold py-3 px-4 rounded-xl text-white text-xs md:text-sm transition flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-indigo-600/10"
+                      >
+                        {analizandoTexto ? (
+                          <>
+                            <span className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
+                            Extrayendo Información con IA...
+                          </>
+                        ) : (
+                          <>
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                            </svg>
+                            Analizar Imagen con Gemini
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Ingesta por Copiado de Texto */}
+                    <div className="space-y-4">
+                      <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
+                        <span className="p-1.5 bg-indigo-500/10 text-indigo-400 rounded-md">
+                          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                          </svg>
+                        </span>
+                        Método B: Copiar / Pegar Texto
+                      </h3>
+
+                      <textarea
+                        value={textoInsumo}
+                        onChange={(e) => setTextoInsumo(e.target.value)}
+                        placeholder="Pega aquí el texto completo o fragmentos de la cotización..."
+                        className="w-full h-[220px] bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs md:text-sm text-slate-100 placeholder-slate-600 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/25 transition resize-none"
+                      />
+
+                      <button
+                        onClick={procesarCotizacionTexto}
+                        disabled={analizandoTexto || !textoInsumo.trim()}
+                        className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 font-bold py-3 px-4 rounded-xl text-white text-xs md:text-sm transition flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-indigo-600/10"
+                      >
+                        {analizandoTexto ? (
+                          <>
+                            <span className="animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />
+                            Estructurando Información con IA...
+                          </>
+                        ) : (
+                          <>
+                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                            </svg>
+                            Analizar Texto con Gemini
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                  </div>
+
+                  {/* Feedback de Errores */}
+                  {errorAnalisis && (
+                    <div className="mt-6 p-4 bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs md:text-sm rounded-xl flex items-start gap-2.5">
+                      <svg className="w-5 h-5 shrink-0 text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                      </svg>
+                      <div>
+                        <p className="font-semibold text-rose-300">No se pudo completar el análisis</p>
+                        <p className="mt-0.5 text-rose-400/90">{errorAnalisis}</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Nota o Consejos para la ingesta exitosa */}
+                <div className="bg-slate-900/20 border border-slate-800/80 rounded-2xl p-5 flex gap-4 items-start">
+                  <div className="p-2 bg-indigo-500/10 text-indigo-400 rounded-lg shrink-0">
+                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <h4 className="font-bold text-slate-200">Recomendaciones de Ingesta</h4>
+                    <p className="text-slate-400">Asegúrate de incluir datos clave como el nombre de la empresa cotizante, montos totales de cobro, plazos estimados de entrega, y condiciones o formas de pago. La IA extraerá los indicadores automáticamente estructurando el comparativo en tiempo real.</p>
+                  </div>
+                </div>
+
+              </div>
+            )}
+
+          </div>
+        </main>
+
+      </div>
+
+      {/* Footer / Nota de Versión */}
+      <footer className="border-t border-slate-800 bg-slate-950 p-4 text-center text-xs text-slate-500 flex flex-col md:flex-row justify-between items-center gap-2">
+        <p>© 2026 SmartQuote Analyzer Platform. Todos los derechos reservados.</p>
+        <p className="flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rounded-full bg-emerald-500 animate-pulse"></span>
+          Motor de IA Gemini 2.5 Activo
+        </p>
+      </footer>
+
+    </div>
+  );
+}
